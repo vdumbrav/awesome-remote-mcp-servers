@@ -27,6 +27,10 @@ function updateReadme(directory, readme) {
   git(directory, 'commit', '-m', 'submission');
 }
 
+function editReadmeWithoutCommit(directory, readme) {
+  writeFileSync(join(directory, 'README.md'), readme);
+}
+
 function git(cwd, ...args) {
   const result = spawnSync('git', args, { cwd, encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr);
@@ -67,6 +71,35 @@ test('allows renaming an existing entry without treating its endpoint as a dupli
   const result = runValidator(directory, 'HEAD^');
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /0 new entries/);
+});
+
+test('validates uncommitted entry additions against the same working-tree snapshot', (t) => {
+  const directory = makeRepo(t);
+  editReadmeWithoutCommit(directory, '# Fixture list\n- [Uncommitted](https://homepage.example.test) `https://mcp.example.test/mcp`\n');
+
+  const result = runValidator(directory, 'HEAD');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /add a Glama connector badge/);
+});
+
+test('rejects an uncommitted duplicate endpoint', (t) => {
+  const endpoint = 'https://mcp.example.test/mcp';
+  const directory = makeRepo(t, `# Fixture list\n${entry('Alpha', endpoint)}\n`);
+  editReadmeWithoutCommit(directory, `# Fixture list\n${entry('Alpha', endpoint)}\n${entry('Alpha copy', endpoint)}\n`);
+
+  const result = runValidator(directory, 'HEAD');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /endpoint already exists/);
+});
+
+test('validates marker-only edits and permits ordinary documentation links', (t) => {
+  const directory = makeRepo(t, `# Fixture list\n${entry('Alpha')}\n`);
+  editReadmeWithoutCommit(directory, `# Fixture list\n${entry('Alpha').replace('🔐 - Provides fixture tools.', 'nonsense')}\n\n## Resources\n\n- [Protocol docs](https://modelcontextprotocol.io/)\n`);
+
+  const result = runValidator(directory, 'HEAD');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /add an auth marker and one-sentence description/);
+  assert.doesNotMatch(result.stderr, /malformed entry header/);
 });
 
 test('rejects adding a second occurrence of an existing endpoint', (t) => {

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 
 const args = process.argv.slice(2);
 const probeEndpoints = args.includes('--probe');
@@ -21,7 +22,7 @@ let currentReadme;
 try {
   baseReadme = git('show', `${baseRef}:README.md`);
   diff = git('diff', '--no-ext-diff', '--unified=0', baseRef, '--', 'README.md');
-  currentReadme = git('show', 'HEAD:README.md');
+  currentReadme = readFileSync('README.md', 'utf8');
 } catch {
   console.error(`Cannot read ${baseRef}:README.md. Fetch the base branch or pass its local ref.`);
   process.exit(2);
@@ -29,12 +30,10 @@ try {
 
 const baseEndpointCounts = countEntryEndpoints(baseReadme);
 const currentEndpointCounts = countEntryEndpoints(currentReadme);
-const addedLines = diff.split('\n')
-  .filter((line) => line.startsWith('+') && !line.startsWith('+++'))
-  .map((line) => line.slice(1));
+const { addedLines, changedLineNumbers, deletedLineAnchors } = parseDiffChanges(diff);
 
 const entryHead = /^-\s*\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)\s+`(https?:\/\/[^`\s]+)`\s*$/;
-const entryHeadCandidate = /^-\s*\[[^\]]+\]\(/;
+const entryHeadCandidate = /^-\s*\[[^\]]+\]\(https?:\/\/[^)\s]+\)\s+(?:`|https?:\/\/)/;
 const badgeLine = /^\s+\[!\[[^\]]*\]\(https:\/\/glama\.ai\/mcp\/connectors\/([^/\s]+\/[^/\s]+)\/badges\/score\.svg\)\]\((https?:\/\/[^)\s]+)\)\s*$/;
 const markerLine = /^\s+([🔓🔑🔐][\s\S]*?)\s+-\s+(\S.*)$/u;
 const entries = [];
@@ -46,19 +45,24 @@ for (const line of addedLines) {
     entries.push(null);
     continue;
   }
-  const head = line.match(entryHead);
-  if (head) {
-    const index = currentLines.indexOf(line);
-    const badge = index >= 0 ? currentLines[index + 1]?.match(badgeLine) : null;
-    const marker = index >= 0 ? currentLines[index + 2]?.match(markerLine) : null;
-    entries.push({
-      name: head[1],
-      endpoint: head[3],
-      badge: badge?.[1] ?? null,
-      markers: marker?.[1].trim() ?? null,
-      description: marker?.[2].trim() ?? null,
-    });
-  }
+}
+
+for (let index = 0; index < currentLines.length; index += 1) {
+  const head = currentLines[index].match(entryHead);
+  if (!head) continue;
+  const headerLine = index + 1;
+  const blockChanged = [headerLine, headerLine + 1, headerLine + 2].some((lineNumber) => changedLineNumbers.has(lineNumber))
+    || [...deletedLineAnchors].some((anchor) => anchor >= headerLine && anchor <= headerLine + 2);
+  if (!blockChanged) continue;
+  const badge = currentLines[index + 1]?.match(badgeLine);
+  const marker = currentLines[index + 2]?.match(markerLine);
+  entries.push({
+    name: head[1],
+    endpoint: head[3],
+    badge: badge?.[1] ?? null,
+    markers: marker?.[1].trim() ?? null,
+    description: marker?.[2].trim() ?? null,
+  });
 }
 
 const changedEntries = entries.filter(Boolean);
@@ -152,4 +156,29 @@ function countEntryEndpoints(readme) {
     counts.set(endpoint, (counts.get(endpoint) ?? 0) + 1);
   }
   return counts;
+}
+
+function parseDiffChanges(diff) {
+  const addedLines = [];
+  const changedLineNumbers = new Set();
+  const deletedLineAnchors = new Set();
+  let newLineNumber = null;
+  for (const line of diff.split('\n')) {
+    const hunk = line.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+    if (hunk) {
+      newLineNumber = Number(hunk[1]);
+      continue;
+    }
+    if (newLineNumber === null || line.startsWith('\\')) continue;
+    if (line.startsWith('+') && !line.startsWith('+++')) {
+      addedLines.push(line.slice(1));
+      changedLineNumbers.add(newLineNumber);
+      newLineNumber += 1;
+    } else if (line.startsWith('-') && !line.startsWith('---')) {
+      deletedLineAnchors.add(newLineNumber);
+    } else if (line.startsWith(' ')) {
+      newLineNumber += 1;
+    }
+  }
+  return { addedLines, changedLineNumbers, deletedLineAnchors };
 }
