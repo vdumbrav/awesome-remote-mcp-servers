@@ -53,7 +53,7 @@ To get one, list your server at [glama.ai/mcp/connectors](https://glama.ai/mcp/c
 [![NAME MCP connector](https://glama.ai/mcp/connectors/NAMESPACE/NAME/badges/score.svg)](https://glama.ai/mcp/connectors/NAMESPACE/NAME)
 ```
 
-`NAMESPACE/NAME` is the reverse-DNS identifier from your connector's URL — for example `io.tseha/tseha`. CI verifies the connector exists; a badge pointing at a missing connector will fail the check.
+`NAMESPACE/NAME` is the reverse-DNS identifier from your connector's URL — for example `io.tseha/tseha`. The optional local `--probe` checks that the connector page responds; PR CI does not verify connector availability.
 
 The badge is required. PRs that add an entry without one are not merged.
 

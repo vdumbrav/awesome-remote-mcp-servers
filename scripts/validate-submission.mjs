@@ -17,56 +17,62 @@ function fail(message) {
 
 let baseReadme;
 let diff;
+let currentReadme;
 try {
   baseReadme = git('show', `${baseRef}:README.md`);
   diff = git('diff', '--no-ext-diff', '--unified=0', baseRef, '--', 'README.md');
+  currentReadme = git('show', 'HEAD:README.md');
 } catch {
   console.error(`Cannot read ${baseRef}:README.md. Fetch the base branch or pass its local ref.`);
   process.exit(2);
 }
 
-const existingEndpoints = new Set(
-  [...baseReadme.matchAll(/`(https:\/\/[^`\s]+)`/g)].map((match) => normalizeEndpoint(match[1])),
-);
+const baseEndpointCounts = countEntryEndpoints(baseReadme);
+const currentEndpointCounts = countEntryEndpoints(currentReadme);
 const addedLines = diff.split('\n')
   .filter((line) => line.startsWith('+') && !line.startsWith('+++'))
   .map((line) => line.slice(1));
 
 const entryHead = /^-\s*\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)\s+`(https?:\/\/[^`\s]+)`\s*$/;
+const entryHeadCandidate = /^-\s*\[[^\]]+\]\(/;
 const badgeLine = /^\s+\[!\[[^\]]*\]\(https:\/\/glama\.ai\/mcp\/connectors\/([^/\s]+\/[^/\s]+)\/badges\/score\.svg\)\]\((https?:\/\/[^)\s]+)\)\s*$/;
 const markerLine = /^\s+([🔓🔑🔐][\s\S]*?)\s+-\s+(\S.*)$/u;
 const entries = [];
+const currentLines = currentReadme.split(/\r?\n/);
 
 for (const line of addedLines) {
+  if (entryHeadCandidate.test(line) && !entryHead.test(line)) {
+    fail(`malformed entry header (expected "- [Name](homepage) \`https://endpoint\`"): ${line.trim()}`);
+    entries.push(null);
+    continue;
+  }
   const head = line.match(entryHead);
   if (head) {
-    entries.push({ name: head[1], endpoint: head[3], badge: null, markers: null, description: null });
-    continue;
-  }
-
-  const current = entries.at(-1);
-  if (!current) continue;
-  const badge = line.match(badgeLine);
-  if (badge) {
-    current.badge = badge[1];
-    continue;
-  }
-  const marker = line.match(markerLine);
-  if (marker) {
-    current.markers = marker[1].trim();
-    current.description = marker[2].trim();
+    const index = currentLines.indexOf(line);
+    const badge = index >= 0 ? currentLines[index + 1]?.match(badgeLine) : null;
+    const marker = index >= 0 ? currentLines[index + 2]?.match(markerLine) : null;
+    entries.push({
+      name: head[1],
+      endpoint: head[3],
+      badge: badge?.[1] ?? null,
+      markers: marker?.[1].trim() ?? null,
+      description: marker?.[2].trim() ?? null,
+    });
   }
 }
 
-const fresh = entries.filter((entry) => !existingEndpoints.has(normalizeEndpoint(entry.endpoint)));
-const seenEndpoints = new Set(existingEndpoints);
-for (const entry of entries) {
+const changedEntries = entries.filter(Boolean);
+const fresh = changedEntries.filter((entry) => !baseEndpointCounts.has(normalizeEndpoint(entry.endpoint)));
+for (const entry of changedEntries) {
   const endpoint = normalizeEndpoint(entry.endpoint);
-  if (seenEndpoints.has(endpoint)) fail(`${entry.name}: endpoint already exists (${entry.endpoint})`);
-  seenEndpoints.add(endpoint);
+  const previousCount = baseEndpointCounts.get(endpoint) ?? 0;
+  const currentCount = currentEndpointCounts.get(endpoint) ?? 0;
+  if (currentCount > previousCount && currentCount > 1) {
+    fail(`${entry.name}: endpoint already exists (${entry.endpoint})`);
+  }
 }
 
-for (const entry of fresh) {
+for (const entry of changedEntries) {
   if (!entry.badge) fail(`${entry.name}: add a Glama connector badge on the second line`);
   if (!entry.markers || !entry.description) {
     fail(`${entry.name}: add an auth marker and one-sentence description on the third line`);
@@ -82,7 +88,7 @@ for (const entry of fresh) {
   if (!entry.description.endsWith('.')) fail(`${entry.name}: description must end with a period`);
 }
 
-if (probeEndpoints) {
+if (probeEndpoints && process.exitCode === undefined) {
   const initBody = JSON.stringify({
     jsonrpc: '2.0', id: 1, method: 'initialize',
     params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'awesome-remote-mcp-servers-check', version: '1.0.0' } },
@@ -101,17 +107,20 @@ if (probeEndpoints) {
         redirect: 'follow',
         signal: AbortSignal.timeout(20000),
       });
-      const text = await response.text();
-      const payload = text.includes('data:')
-        ? text.split('\n').filter((line) => line.startsWith('data:')).map((line) => line.slice(5).trim()).join('')
-        : text;
       const authenticated = response.status === 401 || response.status === 403;
-      let initialized = false;
-      try { initialized = Boolean(JSON.parse(payload).result); } catch { /* Non-JSON response. */ }
-      if (!authenticated && !initialized) fail(`${entry.name}: endpoint did not complete initialize (HTTP ${response.status})`);
-      const detectedMarker = authenticated
-        ? (/resource_metadata|Bearer/i.test(response.headers.get('www-authenticate') ?? '') ? '🔐' : '🔑')
-        : '🔓';
+      let detectedMarker;
+      if (authenticated) {
+        detectedMarker = /resource_metadata|Bearer/i.test(response.headers.get('www-authenticate') ?? '') ? '🔐' : '🔑';
+      } else {
+        const text = await response.text();
+        const payload = text.includes('data:')
+          ? text.split('\n').filter((line) => line.startsWith('data:')).map((line) => line.slice(5).trim()).join('')
+          : text;
+        let initialized = false;
+        try { initialized = Boolean(JSON.parse(payload).result); } catch { /* Non-JSON response. */ }
+        if (!initialized) fail(`${entry.name}: endpoint did not complete initialize (HTTP ${response.status})`);
+        detectedMarker = '🔓';
+      }
       if (entry.markers && !entry.markers.includes(detectedMarker)) {
         fail(`${entry.name}: endpoint indicates ${detectedMarker} authentication, but README says ${entry.markers}`);
       }
@@ -133,4 +142,14 @@ console.log(`Submission validation passed (${fresh.length} new entr${fresh.lengt
 
 function normalizeEndpoint(endpoint) {
   return endpoint.replace(/\/+$/, '').toLowerCase();
+}
+
+function countEntryEndpoints(readme) {
+  const counts = new Map();
+  const entryPattern = /^-\s*\[[^\]]+\]\(https?:\/\/[^)\s]+\)\s+`(https?:\/\/[^`\s]+)`\s*$/gm;
+  for (const match of readme.matchAll(entryPattern)) {
+    const endpoint = normalizeEndpoint(match[1]);
+    counts.set(endpoint, (counts.get(endpoint) ?? 0) + 1);
+  }
+  return counts;
 }
