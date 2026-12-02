@@ -33,7 +33,7 @@ const currentEndpointCounts = countEntryEndpoints(currentReadme);
 const { addedLines, changedLineNumbers, deletedLineAnchors } = parseDiffChanges(diff);
 
 const entryHead = /^-\s*\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)\s+`(https?:\/\/[^`\s]+)`\s*$/;
-const entryHeadCandidate = /^-\s*\[[^\]]+\]\(https?:\/\/[^)\s]+\)\s+(?:`|https?:\/\/)/;
+const entryHeadCandidate = /^-\s*\[[^\]]+\]\([^)]+\)\s+(?:`|https?:\/\/)/;
 const badgeLine = /^\s+\[!\[[^\]]*\]\(https:\/\/glama\.ai\/mcp\/connectors\/([^/\s]+\/[^/\s]+)\/badges\/score\.svg\)\]\((https?:\/\/[^)\s]+)\)\s*$/;
 const markerLine = /^\s+([🔓🔑🔐][\s\S]*?)\s+-\s+(\S.*)$/u;
 const entries = [];
@@ -116,12 +116,13 @@ if (probeEndpoints && process.exitCode === undefined) {
       if (authenticated) {
         detectedMarker = /resource_metadata|Bearer/i.test(response.headers.get('www-authenticate') ?? '') ? '🔐' : '🔑';
       } else {
+        if (!response.ok) {
+          fail(`${entry.name}: endpoint returned HTTP ${response.status}`);
+          continue;
+        }
         const text = await response.text();
-        const payload = text.includes('data:')
-          ? text.split('\n').filter((line) => line.startsWith('data:')).map((line) => line.slice(5).trim()).join('')
-          : text;
-        let initialized = false;
-        try { initialized = Boolean(JSON.parse(payload).result); } catch { /* Non-JSON response. */ }
+        const messages = text.includes('data:') ? parseSseMessages(text) : [parseJson(text)];
+        const initialized = messages.some((message) => message && message.id !== undefined && message.result);
         if (!initialized) fail(`${entry.name}: endpoint did not complete initialize (HTTP ${response.status})`);
         detectedMarker = '🔓';
       }
@@ -181,4 +182,17 @@ function parseDiffChanges(diff) {
     }
   }
   return { addedLines, changedLineNumbers, deletedLineAnchors };
+}
+
+function parseSseMessages(text) {
+  return text.split(/\r?\n\r?\n/).flatMap((event) => {
+    const data = event.split(/\r?\n/)
+      .filter((line) => line.startsWith('data:'))
+      .map((line) => line.slice(5).replace(/^ /, ''));
+    return data.length ? [parseJson(data.join('\n'))] : [];
+  });
+}
+
+function parseJson(text) {
+  try { return JSON.parse(text); } catch { return null; }
 }
