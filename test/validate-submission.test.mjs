@@ -166,6 +166,24 @@ test('rejects duplicate endpoints among entries added by one change', (t) => {
   assert.match(result.stderr, /endpoint already exists/);
 });
 
+test('compares endpoint host case-insensitively while preserving path case', (t) => {
+  const directory = makeRepo(t, `# Fixture list\n${entry('Alpha', 'https://MCP.example.test/Mcp') }\n`);
+  updateReadme(directory, `# Fixture list\n${entry('Alpha', 'https://mcp.example.test/mcp')}\n`);
+
+  const result = runValidator(directory, 'HEAD^');
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /1 new entry/);
+});
+
+test('compares query parameter casing as endpoint-significant', (t) => {
+  const directory = makeRepo(t, `# Fixture list\n${entry('Alpha', 'https://mcp.example.test/mcp?Mode=Full')}\n`);
+  updateReadme(directory, `# Fixture list\n${entry('Alpha', 'https://mcp.example.test/mcp?mode=full')}\n`);
+
+  const result = runValidator(directory, 'HEAD^');
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /1 new entry/);
+});
+
 test('keeps SSE notifications separate from the initialize response', async (t) => {
   const server = createServer((_request, response) => {
     response.writeHead(200, { 'Content-Type': 'text/event-stream' });
@@ -194,6 +212,90 @@ test('keeps SSE notifications separate from the initialize response', async (t) 
   `);
 
   const result = await runValidatorAsync(directory, '--import', './fetch-stub.mjs', validator, 'HEAD^', '--probe');
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /1 new entry/);
+});
+
+for (const response of [
+  { jsonrpc: '2.0', id: 999, result: { protocolVersion: '2025-06-18' } },
+  { jsonrpc: '2.0', id: null, result: { protocolVersion: '2025-06-18' } },
+  { jsonrpc: '1.0', id: 1, result: { protocolVersion: '2025-06-18' } },
+]) {
+  test(`rejects unrelated JSON-RPC response ${JSON.stringify(response)}`, async (t) => {
+    const result = await runProbeFixture(t, {
+      name: 'Unrelated JSON fixture',
+      handler: (_request, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(response));
+      },
+    });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /did not complete initialize/);
+  });
+}
+
+test('rejects an unrelated SSE response id', async (t) => {
+  const result = await runProbeFixture(t, {
+    name: 'Unrelated SSE fixture',
+    handler: (_request, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.end('event: message\ndata: {"jsonrpc":"2.0","id":999,"result":{"protocolVersion":"2025-06-18"}}\n\n');
+    },
+  });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /did not complete initialize/);
+});
+
+test('returns after a valid initialize result on an open SSE stream', async (t) => {
+  let serverEnded = false;
+  const result = await runProbeFixture(t, {
+    name: 'Streaming SSE fixture',
+    handler: (_request, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write('event: message\ndata: {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18"}}\n\n');
+      setTimeout(() => {
+        serverEnded = true;
+        res.end();
+      }, 1500);
+    },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(serverEnded, false, 'validator should cancel after the initialize event');
+});
+
+test('supports the legacy SSE GET transport', async (t) => {
+  let eventStream;
+  const result = await runProbeFixture(t, {
+    name: 'Legacy SSE fixture',
+    handler: (request, res) => {
+      if (request.method === 'POST' && request.url === '/mcp') {
+        res.writeHead(405);
+        res.end();
+        return;
+      }
+      if (request.method === 'GET' && request.url === '/mcp') {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        eventStream = res;
+        res.write('event: endpoint\ndata: /message?session=fixture\n\n');
+        return;
+      }
+      if (request.method === 'POST' && request.url === '/message?session=fixture') {
+        let body = '';
+        request.setEncoding('utf8');
+        request.on('data', (chunk) => { body += chunk; });
+        request.on('end', () => {
+          const message = JSON.parse(body);
+          assert.equal(message.method, 'initialize');
+          res.writeHead(202);
+          res.end();
+          eventStream.write('event: message\ndata: {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18"}}\n\n');
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    },
+  });
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /1 new entry/);
 });
@@ -295,4 +397,26 @@ function runValidatorAsync(cwd, ...args) {
     child.on('error', reject);
     child.on('close', (status) => resolve({ status, stdout, stderr }));
   });
+}
+
+async function runProbeFixture(t, { name, handler }) {
+  const server = createServer(handler);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+
+  const { port } = server.address();
+  const directory = makeRepo(t);
+  updateReadme(directory, `# Fixture list\n${entry(name, `http://127.0.0.1:${port}/mcp`).replace('🔐 -', '🔓 -')}\n`);
+  writeFileSync(join(directory, 'fetch-stub.mjs'), `
+    const fetchImpl = globalThis.fetch;
+    globalThis.fetch = async (input, options) => {
+      if (new URL(input).hostname === 'glama.ai') return new Response('ok', { status: 200 });
+      return fetchImpl(input, options);
+    };
+  `);
+
+  return runValidatorAsync(directory, '--import', './fetch-stub.mjs', validator, 'HEAD^', '--probe');
 }

@@ -116,16 +116,25 @@ if (probeEndpoints && process.exitCode === undefined) {
       if (authenticated) {
         detectedMarker = /resource_metadata|Bearer/i.test(response.headers.get('www-authenticate') ?? '') ? '🔐' : '🔑';
       } else {
-        if (!response.ok) {
+        if ([400, 404, 405, 501].includes(response.status)) {
+          await response.body?.cancel().catch(() => {});
+          const legacy = await probeLegacySse(entry.endpoint, initBody);
+          if (legacy.authenticated) {
+            detectedMarker = legacy.authMarker;
+          } else if (!legacy.initialized) {
+            fail(`${entry.name}: endpoint did not complete initialize (HTTP ${response.status})`);
+            continue;
+          } else {
+            detectedMarker = '🔓';
+          }
+        } else if (!response.ok) {
           fail(`${entry.name}: endpoint returned HTTP ${response.status}`);
           continue;
+        } else {
+          const initialized = await hasInitializeResponse(response);
+          if (!initialized) fail(`${entry.name}: endpoint did not complete initialize (HTTP ${response.status})`);
+          detectedMarker = '🔓';
         }
-        const text = await response.text();
-        const contentType = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
-        const messages = contentType === 'text/event-stream' ? parseSseMessages(text) : [parseJson(text)];
-        const initialized = messages.some((message) => message && message.id !== undefined && message.result);
-        if (!initialized) fail(`${entry.name}: endpoint did not complete initialize (HTTP ${response.status})`);
-        detectedMarker = '🔓';
       }
       if (entry.markers && !entry.markers.includes(detectedMarker)) {
         fail(`${entry.name}: endpoint indicates ${detectedMarker} authentication, but README says ${entry.markers}`);
@@ -147,7 +156,9 @@ if (process.exitCode) process.exit();
 console.log(`Submission validation passed (${fresh.length} new entr${fresh.length === 1 ? 'y' : 'ies'}).`);
 
 function normalizeEndpoint(endpoint) {
-  return endpoint.replace(/\/+$/, '').toLowerCase();
+  const parsed = new URL(endpoint);
+  const pathname = parsed.pathname.replace(/\/+$/, '');
+  return `${parsed.protocol.toLowerCase()}//${parsed.host.toLowerCase()}${pathname}${parsed.search}`;
 }
 
 function countEntryEndpoints(readme) {
@@ -185,13 +196,134 @@ function parseDiffChanges(diff) {
   return { addedLines, changedLineNumbers, deletedLineAnchors };
 }
 
-function parseSseMessages(text) {
-  return text.split(/\r?\n\r?\n/).flatMap((event) => {
-    const data = event.split(/\r?\n/)
-      .filter((line) => line.startsWith('data:'))
-      .map((line) => line.slice(5).replace(/^ /, ''));
-    return data.length ? [parseJson(data.join('\n'))] : [];
+function isInitializeResponse(message) {
+  return Boolean(message)
+    && message.jsonrpc === '2.0'
+    && message.id === 1
+    && message.result !== null
+    && typeof message.result === 'object';
+}
+
+async function hasInitializeResponse(response) {
+  const contentType = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
+  if (contentType !== 'text/event-stream') {
+    try { return isInitializeResponse(await response.json()); } catch { return false; }
+  }
+
+  for await (const event of readSseEvents(response)) {
+    if (event.event === 'message' && isInitializeResponse(parseJson(event.data))) return true;
+  }
+  return false;
+}
+
+async function probeLegacySse(endpoint, initBody) {
+  const response = await fetch(endpoint, {
+    method: 'GET',
+    headers: {
+      Accept: 'text/event-stream',
+      'MCP-Protocol-Version': '2025-06-18',
+      'User-Agent': 'awesome-remote-mcp-servers-check/1.0',
+    },
+    redirect: 'follow',
+    signal: AbortSignal.timeout(20000),
   });
+  const authMarker = authenticationMarker(response);
+  if (authMarker) return { authenticated: true, authMarker, initialized: false };
+  if (!response.ok) throw new Error(`legacy SSE GET returned HTTP ${response.status}`);
+  const contentType = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
+  if (contentType !== 'text/event-stream') throw new Error('legacy SSE GET did not return text/event-stream');
+
+  const events = readSseEvents(response)[Symbol.asyncIterator]();
+  try {
+    let messageEndpoint;
+    while (!messageEndpoint) {
+      const { value, done } = await events.next();
+      if (done) return { authenticated: false, initialized: false };
+      if (value.event === 'endpoint' && value.data.trim()) messageEndpoint = new URL(value.data.trim(), endpoint).href;
+    }
+
+    const messageResponse = await fetch(messageEndpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+        'MCP-Protocol-Version': '2025-06-18',
+        'User-Agent': 'awesome-remote-mcp-servers-check/1.0',
+      },
+      body: initBody,
+      redirect: 'follow',
+      signal: AbortSignal.timeout(20000),
+    });
+    const messageAuthMarker = authenticationMarker(messageResponse);
+    if (messageAuthMarker) return { authenticated: true, authMarker: messageAuthMarker, initialized: false };
+    if (!messageResponse.ok) throw new Error(`legacy SSE message POST returned HTTP ${messageResponse.status}`);
+    await messageResponse.body?.cancel().catch(() => {});
+
+    while (true) {
+      const { value, done } = await events.next();
+      if (done) return { authenticated: false, initialized: false };
+      if (value.event === 'message' && isInitializeResponse(parseJson(value.data))) {
+        return { authenticated: false, initialized: true };
+      }
+    }
+  } finally {
+    await events.return?.();
+  }
+}
+
+function authenticationMarker(response) {
+  if (response.status !== 401 && response.status !== 403) return null;
+  return /resource_metadata|Bearer/i.test(response.headers.get('www-authenticate') ?? '') ? '🔐' : '🔑';
+}
+
+async function* readSseEvents(response) {
+  const reader = response.body?.getReader();
+  if (!reader) return;
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let eventName = 'message';
+  let dataLines = [];
+  const consumeLine = (line) => {
+    if (line === '') {
+      const event = dataLines.length ? { event: eventName, data: dataLines.join('\n') } : null;
+      eventName = 'message';
+      dataLines = [];
+      return event;
+    }
+    if (line.startsWith(':')) return null;
+    const colon = line.indexOf(':');
+    const field = colon < 0 ? line : line.slice(0, colon);
+    const value = colon < 0 ? '' : line.slice(colon + 1).replace(/^ /, '');
+    if (field === 'event') eventName = value;
+    if (field === 'data') dataLines.push(value);
+    return null;
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      buffer += decoder.decode(value ?? new Uint8Array(), { stream: !done });
+      let newline;
+      while ((newline = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, newline).replace(/\r$/, '');
+        buffer = buffer.slice(newline + 1);
+        const event = consumeLine(line);
+        if (event) yield event;
+      }
+      if (done) {
+        if (buffer) {
+          const event = consumeLine(buffer.replace(/\r$/, ''));
+          if (event) yield event;
+        }
+        const event = consumeLine('');
+        if (event) yield event;
+        return;
+      }
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
 }
 
 function parseJson(text) {
