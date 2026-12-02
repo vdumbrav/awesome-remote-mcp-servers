@@ -93,6 +93,21 @@ test('rejects an entry with an invalid homepage URL', (t) => {
   assert.match(result.stderr, /malformed entry header/);
 });
 
+test('rejects an entry with an empty homepage URL', (t) => {
+  const directory = makeRepo(t);
+  updateReadme(directory, [
+    '# Fixture list',
+    '- [Broken]() `https://mcp.example.test/mcp`',
+    '  [![Fixture MCP connector](https://glama.ai/mcp/connectors/example/fixture/badges/score.svg)](https://glama.ai/mcp/connectors/example/fixture)',
+    '  🔐 - Provides fixture tools.',
+    '',
+  ].join('\n'));
+
+  const result = runValidator(directory, 'HEAD^');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /malformed entry header/);
+});
+
 test('allows renaming an existing entry without treating its endpoint as a duplicate', (t) => {
   const directory = makeRepo(t, `# Fixture list\n${entry('Alpha')}\n`);
   updateReadme(directory, `# Fixture list\n${entry('Alpha renamed')}\n`);
@@ -170,6 +185,34 @@ test('keeps SSE notifications separate from the initialize response', async (t) 
   const { port } = server.address();
   const directory = makeRepo(t);
   updateReadme(directory, `# Fixture list\n${entry('SSE fixture', `http://127.0.0.1:${port}/mcp`).replace('🔐 -', '🔓 -')}\n`);
+  writeFileSync(join(directory, 'fetch-stub.mjs'), `
+    const fetchImpl = globalThis.fetch;
+    globalThis.fetch = async (input, options) => {
+      if (new URL(input).hostname === 'glama.ai') return new Response('ok', { status: 200 });
+      return fetchImpl(input, options);
+    };
+  `);
+
+  const result = await runValidatorAsync(directory, '--import', './fetch-stub.mjs', validator, 'HEAD^', '--probe');
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /1 new entry/);
+});
+
+test('does not parse JSON response text as SSE framing', async (t) => {
+  const server = createServer((_request, response) => {
+    response.writeHead(200, { 'Content-Type': 'application/json' });
+    response.end(JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      result: { instructions: 'analyze data: tables' },
+    }));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+
+  const { port } = server.address();
+  const directory = makeRepo(t);
+  updateReadme(directory, `# Fixture list\n${entry('JSON fixture', `http://127.0.0.1:${port}/mcp`).replace('🔐 -', '🔓 -')}\n`);
   writeFileSync(join(directory, 'fetch-stub.mjs'), `
     const fetchImpl = globalThis.fetch;
     globalThis.fetch = async (input, options) => {

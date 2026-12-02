@@ -33,7 +33,7 @@ const currentEndpointCounts = countEntryEndpoints(currentReadme);
 const { addedLines, changedLineNumbers, deletedLineAnchors } = parseDiffChanges(diff);
 
 const entryHead = /^-\s*\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)\s+`(https?:\/\/[^`\s]+)`\s*$/;
-const entryHeadCandidate = /^-\s*\[[^\]]+\]\([^)]+\)\s+(?:`|https?:\/\/)/;
+const entryHeadCandidate = /^-\s*\[[^\]]+\]\([^)]*\)\s+(?:`|https?:\/\/)/;
 const badgeLine = /^\s+\[!\[[^\]]*\]\(https:\/\/glama\.ai\/mcp\/connectors\/([^/\s]+\/[^/\s]+)\/badges\/score\.svg\)\]\((https?:\/\/[^)\s]+)\)\s*$/;
 const markerLine = /^\s+([🔓🔑🔐][\s\S]*?)\s+-\s+(\S.*)$/u;
 const entries = [];
@@ -121,7 +121,8 @@ if (probeEndpoints && process.exitCode === undefined) {
           continue;
         }
         const text = await response.text();
-        const messages = text.includes('data:') ? parseSseMessages(text) : [parseJson(text)];
+        const contentType = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
+        const messages = contentType === 'text/event-stream' ? parseSseMessages(text) : [parseJson(text)];
         const initialized = messages.some((message) => message && message.id !== undefined && message.result);
         if (!initialized) fail(`${entry.name}: endpoint did not complete initialize (HTTP ${response.status})`);
         detectedMarker = '🔓';
