@@ -33,7 +33,7 @@ const currentEndpointCounts = countEntryEndpoints(currentReadme);
 const { addedLines, changedLineNumbers, deletedLineAnchors } = parseDiffChanges(diff);
 
 const entryHead = /^-\s*\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)\s+`(https?:\/\/[^`\s]+)`\s*$/;
-const entryHeadCandidate = /^-\s*\[[^\]]+\]\(https?:\/\/[^)\s]+\)\s+(?:`|https?:\/\/)/;
+const entryHeadCandidate = /^-\s*\[[^\]]+\]\(https?:\/\/[^)\s]+\)\s+\S/;
 const badgeLine = /^\s+\[!\[[^\]]*\]\(https:\/\/glama\.ai\/mcp\/connectors\/([^/\s]+\/[^/\s]+)\/badges\/score\.svg\)\]\((https?:\/\/[^)\s]+)\)\s*$/;
 const markerLine = /^\s+([🔓🔑🔐][\s\S]*?)\s+-\s+(\S.*)$/u;
 const entries = [];
@@ -115,6 +115,8 @@ if (probeEndpoints && process.exitCode === undefined) {
       let detectedMarker;
       if (authenticated) {
         detectedMarker = /resource_metadata|Bearer/i.test(response.headers.get('www-authenticate') ?? '') ? '🔐' : '🔑';
+      } else if (!response.ok) {
+        fail(`${entry.name}: endpoint returned HTTP ${response.status}`);
       } else {
         const text = await response.text();
         const payload = text.includes('data:')
@@ -122,10 +124,13 @@ if (probeEndpoints && process.exitCode === undefined) {
           : text;
         let initialized = false;
         try { initialized = Boolean(JSON.parse(payload).result); } catch { /* Non-JSON response. */ }
-        if (!initialized) fail(`${entry.name}: endpoint did not complete initialize (HTTP ${response.status})`);
-        detectedMarker = '🔓';
+        if (!initialized) {
+          fail(`${entry.name}: endpoint did not complete initialize (HTTP ${response.status})`);
+        } else {
+          detectedMarker = '🔓';
+        }
       }
-      if (entry.markers && !entry.markers.includes(detectedMarker)) {
+      if (detectedMarker && entry.markers && !entry.markers.includes(detectedMarker)) {
         fail(`${entry.name}: endpoint indicates ${detectedMarker} authentication, but README says ${entry.markers}`);
       }
       if (entry.badge) {

@@ -64,6 +64,19 @@ test('rejects a new entry-like header with malformed endpoint formatting', (t) =
   assert.match(result.stderr, /malformed entry header/);
 });
 
+test('rejects a new entry header with arbitrary text where the endpoint should be', (t) => {
+  const directory = makeRepo(t);
+  updateReadme(directory, [
+    '# Fixture list',
+    '- [Bad](https://site.test) broken-endpoint',
+    '',
+  ].join('\n'));
+
+  const result = runValidator(directory, 'HEAD^');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /malformed entry header/);
+});
+
 test('allows renaming an existing entry without treating its endpoint as a duplicate', (t) => {
   const directory = makeRepo(t, `# Fixture list\n${entry('Alpha')}\n`);
   updateReadme(directory, `# Fixture list\n${entry('Alpha renamed')}\n`);
@@ -156,6 +169,30 @@ for (const status of [401, 403]) {
     assert.match(result.stdout, /1 new entry/);
   });
 }
+
+test('rejects an HTTP 500 response even when its JSON-RPC body contains a result', async (t) => {
+  const server = createServer((_request, response) => {
+    response.writeHead(500, { 'Content-Type': 'application/json' });
+    response.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: '2025-06-18' } }));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+
+  const { port } = server.address();
+  const directory = makeRepo(t);
+  updateReadme(directory, `# Fixture list\n${entry('Failing fixture', `http://127.0.0.1:${port}/mcp`).replace('🔐 -', '🔓 -')}\n`);
+  writeFileSync(join(directory, 'fetch-stub.mjs'), `
+    const fetchImpl = globalThis.fetch;
+    globalThis.fetch = async (input, options) => {
+      if (new URL(input).hostname === 'glama.ai') return new Response('ok', { status: 200 });
+      return fetchImpl(input, options);
+    };
+  `);
+
+  const result = await runValidatorAsync(directory, '--import', './fetch-stub.mjs', validator, 'HEAD^', '--probe');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /HTTP 500/);
+});
 
 function runValidatorAsync(cwd, ...args) {
   return new Promise((resolve, reject) => {
