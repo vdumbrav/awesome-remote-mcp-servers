@@ -21,7 +21,7 @@ let diff;
 let currentReadme;
 try {
   baseReadme = git('show', `${baseRef}:README.md`);
-  diff = git('diff', '--no-ext-diff', '--unified=0', baseRef, '--', 'README.md');
+  diff = git('diff', '--no-color', '--no-ext-diff', '--unified=0', baseRef, '--', 'README.md');
   currentReadme = readFileSync('README.md', 'utf8');
 } catch {
   console.error(`Cannot read ${baseRef}:README.md. Fetch the base branch or pass its local ref.`);

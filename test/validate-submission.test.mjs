@@ -64,6 +64,20 @@ test('rejects a new entry-like header with malformed endpoint formatting', (t) =
   assert.match(result.stderr, /malformed entry header/);
 });
 
+test('rejects malformed entries when Git color.ui is always', (t) => {
+  const directory = makeRepo(t);
+  git(directory, 'config', 'color.ui', 'always');
+  updateReadme(directory, [
+    '# Fixture list',
+    '- [Broken](https://homepage.example.test) https://mcp.example.test/mcp',
+    '',
+  ].join('\n'));
+
+  const result = runValidator(directory, 'HEAD^');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /malformed entry header/);
+});
+
 test('allows renaming an existing entry without treating its endpoint as a duplicate', (t) => {
   const directory = makeRepo(t, `# Fixture list\n${entry('Alpha')}\n`);
   updateReadme(directory, `# Fixture list\n${entry('Alpha renamed')}\n`);
